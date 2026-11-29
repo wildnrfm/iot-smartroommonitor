@@ -10,6 +10,7 @@
 #include "secrets.h"
 #define BLYNK_PRINT Serial
 #include <Arduino.h>
+#include <esp_system.h>
 #include <WiFi.h>
 #include <BlynkSimpleEsp32_SSL.h>
 #include <DHT.h>
@@ -77,6 +78,31 @@ bool wifiDilaporkan = false;
 bool pernahCobaBlynk = false;
 unsigned long terakhirCobaBlynk = 0;
 
+// Menjelaskan penyebab ESP32 terakhir restart. BROWNOUT = tegangan suplai sempat drop.
+const char* namaAlasanReset() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "POWERON (baru dinyalakan)";
+    case ESP_RST_SW:       return "SW (restart dari program)";
+    case ESP_RST_PANIC:    return "PANIC (program crash)";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "WATCHDOG (program macet)";
+    case ESP_RST_BROWNOUT: return "BROWNOUT (tegangan suplai drop)";
+    default:               return "LAINNYA";
+  }
+}
+
+// Terapkan keputusan kipas ke relay saat itu juga, tanpa menunggu tugasSensor (2 detik).
+void terapkanKipas() {
+  kipasNyala = modeManual ? kipasManual : panasAktif;
+  digitalWrite(RELAY_PIN, kipasNyala ? RELAY_ON : RELAY_OFF);
+}
+
+// Switch Kipas di aplikasi abu-abu dan tidak bisa disentuh selama Mode Manual mati.
+void perbaruiSwitchKipas() {
+  Blynk.setProperty(V3, "isDisabled", modeManual ? "false" : "true");
+}
+
 BLYNK_CONNECTED() {
   Serial.println("Terhubung ke Blynk Cloud");
   pernahKirim = false;
@@ -85,27 +111,33 @@ BLYNK_CONNECTED() {
   kipasTerkirim = -1;
   muteTerkirim = -1;
   Blynk.syncVirtual(V4, V5);
+  perbaruiSwitchKipas();
 }
 
-// V3 mengalihkan kontrol kipas ke mode manual.
+// V3 hanya berlaku saat Mode Manual aktif. Di mode otomatis perintah ditolak dan
+// switch di aplikasi dikembalikan ke kondisi kipas yang sebenarnya.
 BLYNK_WRITE(V3) {
   if (!modeManual) {
-    modeManual = true;
-    Blynk.virtualWrite(V4, 1);
-    Serial.println("Mode: MANUAL (dari switch kipas)");
+    int sebenarnya = kipasNyala ? 1 : 0;
+    Blynk.virtualWrite(V3, sebenarnya);
+    kipasTerkirim = sebenarnya;
+    Serial.println("Kipas ditolak: aktifkan Mode Manual dulu");
+    return;
   }
   kipasManual = (param.asInt() == 1);
-  kipasTerkirim = kipasManual ? 1 : 0;
+  terapkanKipas();
+  kipasTerkirim = kipasNyala ? 1 : 0;
+  Serial.println(kipasNyala ? "Kipas: ON (manual)" : "Kipas: OFF (manual)");
 }
 
 BLYNK_WRITE(V4) {
   modeManual = (param.asInt() == 1);
-  if (modeManual) {
-    kipasManual = kipasNyala;
-    Blynk.virtualWrite(V3, kipasManual ? 1 : 0);
-  } else {
-    kipasTerkirim = -1;
-  }
+  if (modeManual) kipasManual = kipasNyala;   // mulai dari kondisi kipas saat ini
+  terapkanKipas();
+  int sebenarnya = kipasNyala ? 1 : 0;
+  Blynk.virtualWrite(V3, sebenarnya);
+  kipasTerkirim = sebenarnya;
+  perbaruiSwitchKipas();
   Serial.println(modeManual ? "Mode: MANUAL" : "Mode: OTOMATIS");
 }
 
@@ -143,6 +175,7 @@ void urusKoneksi() {
 
   if (!pernahCobaBlynk || millis() - terakhirCobaBlynk >= COBA_BLYNK_MS) {
     pernahCobaBlynk = true;
+    digitalWrite(BUZZER_PIN, BUZZER_OFF);   // loop tertahan selama connect; jangan sampai buzzer bunyi terus
     Serial.println("Mencoba menyambung ke Blynk...");
     Blynk.connect(5000);
     terakhirCobaBlynk = millis();
@@ -180,6 +213,7 @@ void tugasSensor() {
   float lembap = dht.readHumidity();
   if (isnan(suhu) || isnan(lembap)) {
     Serial.println("Gagal membaca DHT22");
+    terapkanKipas();   // kontrol kipas (terutama manual) tetap berjalan
     return;
   }
 
@@ -192,8 +226,7 @@ void tugasSensor() {
   if (!panas) alarmDibisukan = false;
   digitalWrite(LED_ALARM, panas ? HIGH : LOW);
 
-  kipasNyala = modeManual ? kipasManual : panas;
-  digitalWrite(RELAY_PIN, kipasNyala ? RELAY_ON : RELAY_OFF);
+  terapkanKipas();
 
   const char* status = "Nyaman";
   if (panas) status = "Panas";
@@ -258,6 +291,7 @@ void tugasSensor() {
 
 void setup() {
   Serial.begin(115200);
+  Serial.printf("\nAlasan reset: %s\n", namaAlasanReset());
   pinMode(LED_ALARM, OUTPUT);
   pinMode(LED_LAMPU, OUTPUT);
   pinMode(BUZZER_PIN, OUTPUT);
